@@ -1,0 +1,33 @@
+name: Build Windows executable
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Build executable
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qingmo-desktop-canvas-windows
+          path: dist/*.exe
+          if-no-files-found: error
+

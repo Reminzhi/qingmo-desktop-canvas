@@ -83,13 +83,17 @@ class IconButton(QAbstractButton):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#D8E8FF"))
             painter.drawRoundedRect(rect, 10, 10)
+        if self.isChecked():
+            painter.setPen(QPen(QColor("#F04438"), 1.2))
+            painter.setBrush(QColor("#FFF0EE"))
+            painter.drawRoundedRect(rect, 10, 10)
         elif self.underMouse() and self.isEnabled():
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#EEF4FF"))
             painter.drawRoundedRect(rect, 10, 10)
 
         alpha = 255 if self.isEnabled() else 95
-        color = QColor(58, 67, 82, alpha)
+        color = QColor("#D92D20", alpha) if self.isChecked() else QColor(58, 67, 82, alpha)
         painter.translate(self.width() / 2.0 - 12.0, self.height() / 2.0 - 12.0)
         pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -146,6 +150,13 @@ class IconButton(QAbstractButton):
             painter.drawLine(QPointF(7.5, 11), QPointF(12, 15.5))
             painter.drawLine(QPointF(16.5, 11), QPointF(12, 15.5))
             painter.drawLine(QPointF(5, 20), QPointF(19, 20))
+        elif self._kind == "rect_erase":
+            erase_pen = QPen(color, 1.8, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(erase_pen)
+            painter.drawRect(QRectF(4, 5, 16, 14))
+            painter.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(9, 10), QPointF(15, 15))
+            painter.drawLine(QPointF(15, 10), QPointF(9, 15))
 
 
 class ColorButton(QAbstractButton):
@@ -360,6 +371,7 @@ class ToolbarWindow(QWidget):
     undoRequested = Signal()
     redoRequested = Signal()
     clearRequested = Signal()
+    rectEraseToggled = Signal(bool)
     colorChanged = Signal(QColor)
     widthChanged = Signal(float)
     settingsRequested = Signal()
@@ -383,6 +395,7 @@ class ToolbarWindow(QWidget):
         self._color.setAlpha(255)
         self._width = float(width)
         self._mode_drawing = True
+        self._rectangle_erase_mode = False
         self._wheel_router = WheelRouter()
         self._wheel_passthrough_token = 0
         self._wheel_user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -469,12 +482,16 @@ class ToolbarWindow(QWidget):
         self.undo_button = IconButton("undo", tr("toolbar.undo"), panel)
         self.redo_button = IconButton("redo", tr("toolbar.redo"), panel)
         self.clear_button = IconButton("clear", tr("toolbar.clear"), panel)
+        self.rect_erase_button = IconButton("rect_erase", tr("toolbar.rect_erase"), panel)
+        self.rect_erase_button.setCheckable(True)
         self.undo_button.clicked.connect(lambda _checked=False: self.undoRequested.emit())
         self.redo_button.clicked.connect(lambda _checked=False: self.redoRequested.emit())
         self.clear_button.clicked.connect(lambda _checked=False: self.clearRequested.emit())
+        self.rect_erase_button.toggled.connect(lambda checked: self.rectEraseToggled.emit(bool(checked)))
         row.addWidget(self.undo_button)
         row.addWidget(self.redo_button)
         row.addWidget(self.clear_button)
+        row.addWidget(self.rect_erase_button)
         row.addWidget(Separator(panel))
 
         self.settings_button = IconButton("settings", tr("toolbar.settings"), panel)

@@ -44,13 +44,20 @@ class WheelRouter:
         return bool(self._backend.inject_wheel(vertical_delta, horizontal_delta))
 
 
-def forward_qt_wheel(router: WheelRouter, event: QWheelEvent) -> bool:
+def wheel_event_values(event: QWheelEvent) -> tuple[int, int, int, int]:
     angle = event.angleDelta()
     vertical = int(angle.y())
     horizontal = int(angle.x())
+    pixel = event.pixelDelta()
+    pixel_y = int(pixel.y())
+    pixel_x = int(pixel.x())
     if not vertical and not horizontal and not event.pixelDelta().isNull():
-        pixel = event.pixelDelta()
-        vertical = 120 if pixel.y() > 0 else (-120 if pixel.y() < 0 else 0)
-        horizontal = 120 if pixel.x() > 0 else (-120 if pixel.x() < 0 else 0)
+        vertical = 120 if pixel_y > 0 else (-120 if pixel_y < 0 else 0)
+        horizontal = 120 if pixel_x > 0 else (-120 if pixel_x < 0 else 0)
+    return vertical, horizontal, pixel_y, pixel_x
+
+
+def forward_qt_wheel(router: WheelRouter, event: QWheelEvent) -> bool:
+    vertical, horizontal, _pixel_y, _pixel_x = wheel_event_values(event)
     return router.forward(vertical, horizontal)
 

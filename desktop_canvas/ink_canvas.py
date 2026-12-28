@@ -11,6 +11,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QGuiApplication,
+    QImage,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -18,13 +19,12 @@ from PySide6.QtGui import (
     QPainterPathStroker,
     QPen,
     QPixmap,
-    QPolygonF,
     QWheelEvent,
 )
 from PySide6.QtWidgets import QWidget
 
 from .i18n import tr
-from .wheel_router import WheelRouter, forward_qt_wheel
+from .wheel_router import WheelRouter, forward_qt_wheel, wheel_event_values
 
 
 GWL_EXSTYLE = -20
@@ -45,11 +45,20 @@ class Stroke:
     points: list[QPointF] = field(default_factory=list)
     widths: list[float] = field(default_factory=list)
     path: QPainterPath = field(default_factory=QPainterPath)
+    ribbon_path: QPainterPath = field(default_factory=QPainterPath)
     live_path: QPainterPath = field(default_factory=QPainterPath)
     erased: bool = False
+    serial: int = 0
 
     def rebuild_path(self) -> None:
-        self.path = build_ribbon_path(self.points, self.widths)
+        if self.points:
+            points, widths = trim_tail_hooks(self.points, self.widths)
+            control_points, _control_widths = centered_smooth_stroke(points, widths)
+            self.path = build_smooth_path(control_points)
+            self.ribbon_path = build_ribbon_path(points, widths)
+        else:
+            self.path = QPainterPath()
+            self.ribbon_path = QPainterPath()
 
     def rebuild_live_path(self) -> None:
         if self.points:
@@ -65,13 +74,19 @@ class Stroke:
             points=[QPointF(point) for point in self.points],
             widths=list(self.widths),
             path=QPainterPath(self.path),
+            ribbon_path=QPainterPath(self.ribbon_path),
             live_path=QPainterPath(self.live_path),
             erased=self.erased,
+            serial=self.serial,
         )
 
 
 def clone_strokes(strokes: list[Stroke]) -> list[Stroke]:
     return [stroke.copy() for stroke in strokes]
+
+
+def clone_erase_masks(masks: list[tuple[int, QPainterPath]]) -> list[tuple[int, QPainterPath]]:
+    return [(serial, QPainterPath(mask)) for serial, mask in masks]
 
 
 class AdaptivePointSmoother:
@@ -126,30 +141,67 @@ def build_smooth_path(points: list[QPointF]) -> QPainterPath:
 
 
 def centered_smooth_stroke(points: list[QPointF], widths: list[float]) -> tuple[list[QPointF], list[float]]:
-    """Damp local jitter with a centered 1-2-1 kernel while preserving the live tip."""
+    """Damp small handwriting jitter with two centered passes and no tip lag."""
     count = len(points)
     if count < 3:
         return [QPointF(point) for point in points], list(widths)
-    smoothed_points = [QPointF(points[0])]
-    smoothed_widths = [widths[0]]
-    for index in range(1, count - 1):
-        previous = points[index - 1]
-        current = points[index]
-        following = points[index + 1]
-        smoothed_points.append(
-            QPointF(
-                0.25 * previous.x() + 0.5 * current.x() + 0.25 * following.x(),
-                0.25 * previous.y() + 0.5 * current.y() + 0.25 * following.y(),
+    smoothed_points = [QPointF(point) for point in points]
+    smoothed_widths = list(widths)
+    for _pass in range(2):
+        previous_points = smoothed_points
+        previous_widths = smoothed_widths
+        smoothed_points = [QPointF(previous_points[0])]
+        smoothed_widths = [previous_widths[0]]
+        for index in range(1, count - 1):
+            before = previous_points[index - 1]
+            current = previous_points[index]
+            after = previous_points[index + 1]
+            smoothed_points.append(
+                QPointF(
+                    0.25 * before.x() + 0.5 * current.x() + 0.25 * after.x(),
+                    0.25 * before.y() + 0.5 * current.y() + 0.25 * after.y(),
+                )
             )
-        )
-        smoothed_widths.append(0.25 * widths[index - 1] + 0.5 * widths[index] + 0.25 * widths[index + 1])
-    smoothed_points.append(QPointF(points[-1]))
-    smoothed_widths.append(widths[-1])
+            smoothed_widths.append(
+                0.25 * previous_widths[index - 1]
+                + 0.5 * previous_widths[index]
+                + 0.25 * previous_widths[index + 1]
+            )
+        smoothed_points.append(QPointF(previous_points[-1]))
+        smoothed_widths.append(previous_widths[-1])
     return smoothed_points, smoothed_widths
 
 
-def sample_smooth_stroke(points: list[QPointF], widths: list[float], steps: int = 4) -> tuple[list[QPointF], list[float]]:
+def trim_tail_hooks(
+    points: list[QPointF],
+    widths: list[float],
+    max_hook_length: float = 6.0,
+    min_direction_cosine: float = 0.55,
+) -> tuple[list[QPointF], list[float]]:
+    """Drop tiny mouse-lift reversals that otherwise look like a terminal hook."""
+    kept_points = [QPointF(point) for point in points]
+    kept_widths = list(widths)
+    while len(kept_points) >= 3:
+        first, corner, last = kept_points[-3], kept_points[-2], kept_points[-1]
+        incoming_x = corner.x() - first.x()
+        incoming_y = corner.y() - first.y()
+        outgoing_x = last.x() - corner.x()
+        outgoing_y = last.y() - corner.y()
+        incoming_length = math.hypot(incoming_x, incoming_y)
+        outgoing_length = math.hypot(outgoing_x, outgoing_y)
+        if outgoing_length > max_hook_length or incoming_length < 0.01 or outgoing_length < 0.01:
+            break
+        cosine = (incoming_x * outgoing_x + incoming_y * outgoing_y) / (incoming_length * outgoing_length)
+        if cosine >= min_direction_cosine:
+            break
+        kept_points.pop()
+        kept_widths.pop()
+    return kept_points, kept_widths
+
+
+def sample_smooth_stroke(points: list[QPointF], widths: list[float], steps: int = 6) -> tuple[list[QPointF], list[float]]:
     """Sample the same quadratic curve used for smoothing, with interpolated width."""
+    points, widths = trim_tail_hooks(points, widths)
     if len(points) < 3:
         return [QPointF(point) for point in points], list(widths)
     points, widths = centered_smooth_stroke(points, widths)
@@ -215,33 +267,41 @@ def build_ribbon_path(points: list[QPointF], widths: list[float]) -> QPainterPat
         fallback = widths[-1] if widths else 3.0
         widths = [fallback] * len(points)
     points, widths = sample_smooth_stroke(points, widths)
+    radii = [max(0.35, width / 2.0) for width in widths]
+    if len(points) == 1:
+        path.addEllipse(points[0], radii[0], radii[0])
+        return path
 
-    for point, width in zip(points, widths):
-        radius = max(0.35, width / 2.0)
-        path.addEllipse(point, radius, radius)
-
-    for index in range(len(points) - 1):
-        start = points[index]
-        end = points[index + 1]
-        dx = end.x() - start.x()
-        dy = end.y() - start.y()
+    left_edge: list[QPointF] = []
+    right_edge: list[QPointF] = []
+    count = len(points)
+    for index, point in enumerate(points):
+        if index == 0:
+            dx = points[1].x() - point.x()
+            dy = points[1].y() - point.y()
+        elif index == count - 1:
+            dx = point.x() - points[index - 1].x()
+            dy = point.y() - points[index - 1].y()
+        else:
+            dx = points[index + 1].x() - points[index - 1].x()
+            dy = points[index + 1].y() - points[index - 1].y()
         length = math.hypot(dx, dy)
         if length < 0.001:
-            continue
-        nx = -dy / length
-        ny = dx / length
-        start_radius = max(0.35, widths[index] / 2.0)
-        end_radius = max(0.35, widths[index + 1] / 2.0)
-        polygon = QPolygonF(
-            [
-                QPointF(start.x() + nx * start_radius, start.y() + ny * start_radius),
-                QPointF(start.x() - nx * start_radius, start.y() - ny * start_radius),
-                QPointF(end.x() - nx * end_radius, end.y() - ny * end_radius),
-                QPointF(end.x() + nx * end_radius, end.y() + ny * end_radius),
-            ]
-        )
-        path.addPolygon(polygon)
-        path.closeSubpath()
+            nx, ny = 0.0, 1.0
+        else:
+            nx, ny = -dy / length, dx / length
+        radius = radii[index]
+        left_edge.append(QPointF(point.x() + nx * radius, point.y() + ny * radius))
+        right_edge.append(QPointF(point.x() - nx * radius, point.y() - ny * radius))
+
+    path.moveTo(right_edge[0])
+    for point in right_edge[1:]:
+        path.lineTo(point)
+    for point in reversed(left_edge):
+        path.lineTo(point)
+    path.closeSubpath()
+    path.addEllipse(points[0], radii[0], radii[0])
+    path.addEllipse(points[-1], radii[-1], radii[-1])
     return path
 
 
@@ -288,6 +348,8 @@ class InkCanvas(QWidget):
         self._pen_color = QColor("#1677FF")
         self._pen_width = 3.0
         self._strokes: list[Stroke] = []
+        self._erase_masks: list[tuple[int, QPainterPath]] = []
+        self._stroke_serial = 0
         self._actions: list[tuple[str, object]] = []
         self._redo_stack: list[tuple[str, object]] = []
         self._current: Stroke | None = None
@@ -295,6 +357,9 @@ class InkCanvas(QWidget):
         self._interactive = True
         self._wheel_router = WheelRouter()
         self._wheel_passthrough_token = 0
+        self._follow_wheel_scroll = False
+        self._ink_offset_x = 0
+        self._ink_offset_y = 0
 
         self._eraser_radius = 10.0
         self._erasing = False
@@ -302,8 +367,18 @@ class InkCanvas(QWidget):
         self._eraser_points: list[QPointF] = []
         self._eraser_moved = False
         self._eraser_before: list[Stroke] = []
+        self._eraser_masks_before: list[QPainterPath] = []
         self._eraser_changed = False
         self._eraser_cursor: QPointF | None = None
+        self._rectangle_erase_mode = False
+        self._rectangle_selecting = False
+        self._rectangle_start = QPointF()
+        self._rectangle_current = QPointF()
+        self._rectangle_before: list[Stroke] = []
+        self._rectangle_masks_before: list[QPainterPath] = []
+        self._stroke_cache: QImage | None = None
+        self._stroke_cache_dirty = True
+        self._cache_rebuild_count = 0
 
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -320,6 +395,13 @@ class InkCanvas(QWidget):
             ctypes.c_uint,
         ]
         self._user32.SetWindowPos.restype = ctypes.c_bool
+        self._user32.SystemParametersInfoW.argtypes = [
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        self._user32.SystemParametersInfoW.restype = ctypes.c_bool
 
         app = QGuiApplication.instance()
         if app is not None:
@@ -347,11 +429,39 @@ class InkCanvas(QWidget):
     def interactive(self) -> bool:
         return self._interactive
 
+    @property
+    def rectangle_erase_mode(self) -> bool:
+        return self._rectangle_erase_mode
+
+    @property
+    def follow_wheel_scroll(self) -> bool:
+        return self._follow_wheel_scroll
+
     def set_pen_style(self, color: QColor, width: float) -> None:
         normalized = QColor(color)
         normalized.setAlpha(255)
         self._pen_color = normalized
         self._pen_width = max(1.2, min(12.0, float(width)))
+
+    def set_follow_wheel_scroll(self, enabled: bool) -> None:
+        self._follow_wheel_scroll = bool(enabled)
+
+    def _screen_to_world(self, point: QPointF) -> QPointF:
+        return QPointF(point.x() - self._ink_offset_x, point.y() - self._ink_offset_y)
+
+    def _update_world_rect(self, rect) -> None:
+        self.update(rect.translated(self._ink_offset_x, self._ink_offset_y))
+
+    def set_rectangle_erase_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._rectangle_erase_mode:
+            return
+        self._rectangle_erase_mode = enabled
+        self._rectangle_selecting = False
+        self._current = None
+        if self._interactive and self.isVisible():
+            self.setCursor(Qt.CursorShape.CrossCursor if enabled else _make_brush_cursor())
+        self.update()
 
     def _watch_screen(self, screen) -> None:
         try:
@@ -369,6 +479,10 @@ class InkCanvas(QWidget):
             virtual = QRectF(geometry) if virtual.isNull() else virtual.united(QRectF(geometry))
         self.setGeometry(virtual.toRect())
 
+    def resizeEvent(self, event) -> None:
+        self._invalidate_stroke_cache()
+        super().resizeEvent(event)
+
     def show_in_mode(self, interactive: bool) -> None:
         self._wheel_passthrough_token += 1
         self.sync_geometry()
@@ -377,9 +491,10 @@ class InkCanvas(QWidget):
             self._current = None
             self._erasing = False
             self._eraser_cursor = None
+            self._rectangle_selecting = False
         self._apply_click_through(not interactive)
         if interactive:
-            self.setCursor(_make_brush_cursor())
+            self.setCursor(Qt.CursorShape.CrossCursor if self._rectangle_erase_mode else _make_brush_cursor())
             self.show()
             self.raise_()
             self.update()
@@ -420,6 +535,9 @@ class InkCanvas(QWidget):
         if not self._interactive:
             event.ignore()
             return
+        vertical, horizontal, pixel_y, pixel_x = wheel_event_values(event)
+        if self._follow_wheel_scroll:
+            self._shift_ink_with_wheel(vertical, horizontal, pixel_y, pixel_x)
         self._wheel_passthrough_token += 1
         token = self._wheel_passthrough_token
         # Temporarily let native wheel input pass to the real window below.
@@ -436,6 +554,136 @@ class InkCanvas(QWidget):
         if token == self._wheel_passthrough_token and self._interactive:
             self._apply_click_through(False)
 
+    def _cache_dimensions_match(self) -> bool:
+        if self._stroke_cache is None:
+            return False
+        ratio = max(1.0, float(self.devicePixelRatioF()))
+        width = max(1, round(self.width() * ratio))
+        height = max(1, round(self.height() * ratio))
+        return self._stroke_cache.width() == width and self._stroke_cache.height() == height
+
+    def _invalidate_stroke_cache(self) -> None:
+        self._stroke_cache_dirty = True
+        self._stroke_cache = None
+
+    def _ensure_stroke_cache(self) -> QImage:
+        if not self._stroke_cache_dirty and self._cache_dimensions_match():
+            return self._stroke_cache
+        ratio = max(1.0, float(self.devicePixelRatioF()))
+        cache = QImage(
+            max(1, round(self.width() * ratio)),
+            max(1, round(self.height() * ratio)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        cache.setDevicePixelRatio(ratio)
+        cache.fill(Qt.GlobalColor.transparent)
+        cache_painter = QPainter(cache)
+        cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        self._paint_strokes_with_masks(cache_painter)
+        cache_painter.end()
+        self._stroke_cache = cache
+        self._stroke_cache_dirty = False
+        self._cache_rebuild_count += 1
+        return cache
+
+    def _append_stroke_to_cache(self, stroke: Stroke) -> bool:
+        if self._stroke_cache_dirty or not self._cache_dimensions_match():
+            return False
+        cache_painter = QPainter(self._stroke_cache)
+        cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        self._draw_stroke(cache_painter, stroke)
+        cache_painter.end()
+        return True
+
+    def _paint_strokes_with_masks(self, painter: QPainter) -> None:
+        masks = sorted(self._erase_masks, key=lambda item: item[0])
+        mask_index = 0
+        for stroke in self._strokes:
+            while mask_index < len(masks) and masks[mask_index][0] < stroke.serial:
+                self._paint_erase_mask(painter, masks[mask_index][1])
+                mask_index += 1
+            self._draw_stroke(painter, stroke)
+        while mask_index < len(masks):
+            self._paint_erase_mask(painter, masks[mask_index][1])
+            mask_index += 1
+
+    @staticmethod
+    def _paint_erase_mask(painter: QPainter, mask: QPainterPath) -> None:
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 255))
+        painter.drawPath(mask)
+        painter.restore()
+
+    def _erase_from_stroke_cache(self, shape: QPainterPath) -> None:
+        if self._stroke_cache_dirty or not self._cache_dimensions_match():
+            return
+        cache_painter = QPainter(self._stroke_cache)
+        cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cache_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+        cache_painter.setPen(Qt.PenStyle.NoPen)
+        cache_painter.setBrush(QColor(0, 0, 0, 255))
+        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        cache_painter.drawPath(shape)
+        cache_painter.end()
+
+    def _shift_ink_with_wheel(
+        self,
+        vertical_delta: int,
+        horizontal_delta: int,
+        pixel_y: int,
+        pixel_x: int,
+    ) -> None:
+        if pixel_y:
+            shift_y = pixel_y
+        else:
+            lines = ctypes.c_uint(3)
+            self._user32.SystemParametersInfoW(104, 0, ctypes.byref(lines), 0)
+            line_count = int(lines.value)
+            if line_count == 0 or line_count == 0xFFFFFFFF:
+                line_count = max(3, min(12, round(self.height() / 120.0)))
+            shift_y = round((vertical_delta / 120.0) * line_count * 33.0)
+        if pixel_x:
+            shift_x = -pixel_x
+        else:
+            chars = ctypes.c_uint(3)
+            self._user32.SystemParametersInfoW(108, 0, ctypes.byref(chars), 0)
+            char_count = int(chars.value) if int(chars.value) not in (0, 0xFFFFFFFF) else 3
+            shift_x = -round((horizontal_delta / 120.0) * char_count * 8.0)
+        if not shift_x and not shift_y:
+            return
+        if not self._stroke_cache_dirty and self._cache_dimensions_match() and self._stroke_cache is not None:
+            old_cache = self._stroke_cache
+            shifted = QImage(old_cache.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            shifted.setDevicePixelRatio(old_cache.devicePixelRatio())
+            shifted.fill(Qt.GlobalColor.transparent)
+            cache_painter = QPainter(shifted)
+            cache_painter.drawImage(QPointF(shift_x, shift_y), old_cache)
+            cache_painter.end()
+            self._stroke_cache = shifted
+        self._ink_offset_x += shift_x
+        self._ink_offset_y += shift_y
+        self.update()
+
+    @staticmethod
+    def _bounds_around_points(points: list[QPointF], padding: float):
+        min_x = min(point.x() for point in points)
+        max_x = max(point.x() for point in points)
+        min_y = min(point.y() for point in points)
+        max_y = max(point.y() for point in points)
+        return QRectF(
+            min_x - padding,
+            min_y - padding,
+            max_x - min_x + padding * 2.0,
+            max_y - min_y + padding * 2.0,
+        ).toAlignedRect()
+
+    def _selection_rect(self) -> QRectF:
+        return QRectF(self._rectangle_start, self._rectangle_current).normalized()
+
     def paintEvent(self, event) -> None:
         del event
         painter = QPainter(self)
@@ -443,8 +691,9 @@ class InkCanvas(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        for stroke in self._strokes:
-            self._draw_stroke(painter, stroke)
+        painter.drawImage(0, 0, self._ensure_stroke_cache())
+        painter.save()
+        painter.translate(self._ink_offset_x, self._ink_offset_y)
         if self._current is not None:
             self._draw_live_stroke(painter, self._current)
         if self._interactive and self._eraser_cursor is not None:
@@ -453,23 +702,45 @@ class InkCanvas(QWidget):
             painter.drawEllipse(self._eraser_cursor, self._eraser_radius, self._eraser_radius)
             painter.setPen(QPen(QColor(255, 255, 255, 235), 2.4))
             painter.drawEllipse(self._eraser_cursor, self._eraser_radius, self._eraser_radius)
+        painter.restore()
+        if self._interactive and self._rectangle_selecting:
+            selection = self._selection_rect()
+            painter.fillRect(selection, QColor(22, 119, 255, 34))
+            selection_pen = QPen(QColor("#1677FF"), 1.5, Qt.PenStyle.DashLine)
+            selection_pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+            painter.setPen(selection_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(selection)
 
     @staticmethod
     def _draw_stroke(painter: QPainter, stroke: Stroke) -> None:
-        if not stroke.path.isEmpty():
-            painter.fillPath(stroke.path, stroke.color)
+        if not stroke.points:
+            return
+        if not stroke.ribbon_path.isEmpty():
+            painter.fillPath(stroke.ribbon_path, stroke.color)
+            return
+        if len(stroke.points) == 1:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(stroke.color)
+            painter.drawEllipse(stroke.points[0], stroke.width / 2.0, stroke.width / 2.0)
+            return
+        pen = QPen(stroke.color, stroke.width)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(stroke.path)
 
     @staticmethod
     def _draw_live_stroke(painter: QPainter, stroke: Stroke) -> None:
         if not stroke.points:
             return
-        live_width = stroke.widths[-1] if stroke.widths else stroke.width
         if len(stroke.points) == 1:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(stroke.color)
-            painter.drawEllipse(stroke.points[0], live_width / 2.0, live_width / 2.0)
+            painter.drawEllipse(stroke.points[0], stroke.width / 2.0, stroke.width / 2.0)
             return
-        pen = QPen(stroke.color, live_width)
+        pen = QPen(stroke.color, stroke.width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -477,17 +748,27 @@ class InkCanvas(QWidget):
         painter.drawPath(stroke.live_path)
 
     def _dynamic_width(self, start: QPointF, end: QPointF) -> float:
-        distance = math.hypot(end.x() - start.x(), end.y() - start.y())
+        dx = end.x() - start.x()
+        dy = end.y() - start.y()
+        distance = math.hypot(dx, dy)
         speed = max(0.0, min(1.0, (distance - 1.4) / 18.0))
-        return max(0.75, self._pen_width * (1.07 - 0.42 * speed))
+        downward = max(-1.0, min(1.0, dy / distance)) if distance > 0.001 else 0.0
+        calligraphy = 0.95 + 0.24 * downward
+        pressure = 1.0 + 0.10 * (1.0 - speed)
+        return max(0.65, self._pen_width * calligraphy * pressure)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self._interactive:
             event.ignore()
             return
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._rectangle_erase_mode:
+                self._begin_rectangle_erase(event.position())
+                event.accept()
+                return
+            world_position = self._screen_to_world(event.position())
             self._smoother.reset()
-            first = self._smoother.add(event.position(), force=True) or event.position()
+            first = self._smoother.add(world_position, force=True) or world_position
             self._current = Stroke(
                 QColor(self._pen_color),
                 self._pen_width,
@@ -495,10 +776,10 @@ class InkCanvas(QWidget):
                 [max(0.75, self._pen_width * 0.78)],
             )
             self._current.rebuild_live_path()
-            self.update()
+            self._update_world_rect(self._bounds_around_points([first], self._pen_width + 6.0))
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
-            self._begin_erase(event.position())
+            self._begin_erase(self._screen_to_world(event.position()))
             event.accept()
         else:
             event.ignore()
@@ -513,18 +794,23 @@ class InkCanvas(QWidget):
         self._current.points.append(emitted)
         self._current.widths.append(self._dynamic_width(previous, emitted))
         self._current.rebuild_live_path()
-        self.update()
+        padding = max(self._current.widths[-4:]) / 2.0 + 8.0
+        self._update_world_rect(self._bounds_around_points(self._current.points[-4:], padding))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._rectangle_selecting and event.buttons() & Qt.MouseButton.LeftButton:
+            self._update_rectangle_erase(event.position())
+            event.accept()
+            return
         if self._erasing and event.buttons() & Qt.MouseButton.RightButton:
-            self._update_eraser(event.position())
+            self._update_eraser(self._screen_to_world(event.position()))
             event.accept()
             return
         if self._current is not None and event.buttons() & Qt.MouseButton.LeftButton:
             coalesced = event.points()
             positions = [QPointF(point.position()) for point in coalesced] if coalesced else [event.position()]
             for position in positions:
-                self._append_point(position)
+                self._append_point(self._screen_to_world(position))
             event.accept()
             return
         event.ignore()
@@ -535,7 +821,7 @@ class InkCanvas(QWidget):
         final_point = self._smoother.add(position, force=True)
         if final_point is not None:
             last_point = self._current.points[-1]
-            if math.hypot(final_point.x() - last_point.x(), final_point.y() - last_point.y()) > 0.05:
+            if math.hypot(final_point.x() - last_point.x(), final_point.y() - last_point.y()) > 1.2:
                 final_width = self._dynamic_width(last_point, final_point)
                 if len(self._current.widths) >= 2:
                     self._current.widths[-2] *= 0.9
@@ -549,20 +835,28 @@ class InkCanvas(QWidget):
                 self._current.widths[-1] *= 0.72
         finished = self._current
         self._current = None
+        self._stroke_serial += 1
+        finished.serial = self._stroke_serial
         finished.rebuild_path()
         self._strokes.append(finished)
         self._actions.append(("add", finished))
+        self._append_stroke_to_cache(finished)
         self._redo_stack.clear()
         self._emit_history()
-        self.update()
+        stroke_bounds = finished.path.boundingRect().adjusted(-4.0, -4.0, 4.0, 4.0)
+        self._update_world_rect(stroke_bounds.toAlignedRect())
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._rectangle_selecting:
+            self._finish_rectangle_erase(event.position())
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._current is not None:
-            self._finish_left_stroke(event.position())
+            self._finish_left_stroke(self._screen_to_world(event.position()))
             event.accept()
             return
         if event.button() == Qt.MouseButton.RightButton and self._erasing:
-            self._finish_erase(event.position())
+            self._finish_erase(self._screen_to_world(event.position()))
             event.accept()
             return
         event.ignore()
@@ -570,29 +864,71 @@ class InkCanvas(QWidget):
     def contextMenuEvent(self, event) -> None:
         event.accept()
 
+    def _begin_rectangle_erase(self, position: QPointF) -> None:
+        self._rectangle_selecting = True
+        self._rectangle_start = QPointF(position)
+        self._rectangle_current = QPointF(position)
+        self._rectangle_before = clone_strokes(self._strokes)
+        self._rectangle_masks_before = clone_erase_masks(self._erase_masks)
+        self.update(self._bounds_around_points([position], 5.0))
+
+    def _update_rectangle_erase(self, position: QPointF) -> None:
+        old_selection = self._selection_rect().adjusted(-4.0, -4.0, 4.0, 4.0)
+        self._rectangle_current = QPointF(position)
+        new_selection = self._selection_rect().adjusted(-4.0, -4.0, 4.0, 4.0)
+        self.update(old_selection.united(new_selection).toAlignedRect())
+
+    def _finish_rectangle_erase(self, position: QPointF) -> None:
+        self._rectangle_current = QPointF(position)
+        selection = self._selection_rect()
+        self._rectangle_selecting = False
+        if selection.width() >= 3.0 and selection.height() >= 3.0:
+            shape = QPainterPath()
+            shape.addRect(selection.translated(-self._ink_offset_x, -self._ink_offset_y))
+            if self._apply_eraser_shape(shape):
+                self._erase_masks.append((self._stroke_serial, QPainterPath(shape)))
+                after_strokes = clone_strokes(self._strokes)
+                after_masks = clone_erase_masks(self._erase_masks)
+                self._actions.append(
+                    ("erase", (self._rectangle_before, self._rectangle_masks_before, after_strokes, after_masks))
+                )
+                self._redo_stack.clear()
+                self._emit_history()
+        self._rectangle_before = []
+        self._rectangle_masks_before = []
+        self.update(selection.adjusted(-5.0, -5.0, 5.0, 5.0).toAlignedRect())
+
     def _begin_erase(self, position: QPointF) -> None:
         self._erasing = True
         self._eraser_start = QPointF(position)
         self._eraser_points = [QPointF(position)]
         self._eraser_moved = False
         self._eraser_before = clone_strokes(self._strokes)
+        self._eraser_masks_before = clone_erase_masks(self._erase_masks)
         self._eraser_changed = False
         self._eraser_cursor = QPointF(position)
-        self.update()
+        self._update_world_rect(self._bounds_around_points([position], self._eraser_radius + 6.0))
 
     def _update_eraser(self, position: QPointF) -> None:
+        previous_cursor = self._eraser_cursor
         point = QPointF(position)
         self._eraser_cursor = point
         if not self._eraser_moved:
             if math.hypot(point.x() - self._eraser_start.x(), point.y() - self._eraser_start.y()) < 2.0:
-                self.update()
+                covered = [self._eraser_start, point]
+                if previous_cursor is not None:
+                    covered.append(previous_cursor)
+                self._update_world_rect(self._bounds_around_points(covered, self._eraser_radius + 7.0))
                 return
             self._eraser_moved = True
         last = self._eraser_points[-1]
+        covered = [last, point]
+        if previous_cursor is not None:
+            covered.append(previous_cursor)
         if math.hypot(point.x() - last.x(), point.y() - last.y()) >= 2.0:
             self._eraser_points.append(point)
             self._apply_eraser_shape(self._eraser_shape([last, point]))
-        self.update()
+        self._update_world_rect(self._bounds_around_points(covered, self._eraser_radius + 7.0))
 
     def _eraser_shape(self, points: list[QPointF]) -> QPainterPath:
         shape = QPainterPath()
@@ -608,36 +944,29 @@ class InkCanvas(QWidget):
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         return stroker.createStroke(centerline)
 
-    def _apply_eraser_shape(self, shape: QPainterPath) -> None:
-        updated: list[Stroke] = []
-        changed = False
-        for stroke in self._strokes:
-            if not stroke.path.intersects(shape):
-                updated.append(stroke)
-                continue
-            remaining = stroke.path.subtracted(shape)
-            if remaining.isEmpty():
-                changed = True
-                continue
-            if remaining == stroke.path:
-                updated.append(stroke)
-                continue
-            clone = stroke.copy()
-            clone.path = remaining
-            clone.erased = True
-            updated.append(clone)
-            changed = True
-        if changed:
-            self._strokes = updated
-            self._eraser_changed = True
+    def _apply_eraser_shape(self, shape: QPainterPath) -> bool:
+        if shape.isEmpty():
+            return False
+        self._erase_from_stroke_cache(shape)
+        self._eraser_changed = True
+        return True
 
     def _erase_whole_stroke_at(self, position: QPointF) -> None:
-        hit_shape = QPainterPath()
-        hit_shape.addEllipse(position, self._eraser_radius, self._eraser_radius)
         for index in range(len(self._strokes) - 1, -1, -1):
-            if self._strokes[index].path.intersects(hit_shape):
+            stroke = self._strokes[index]
+            if len(stroke.points) == 1:
+                distance = math.hypot(position.x() - stroke.points[0].x(), position.y() - stroke.points[0].y())
+                hit = distance <= self._eraser_radius + stroke.width / 2.0
+            else:
+                hit_area = QPainterPathStroker()
+                hit_area.setWidth(stroke.width + self._eraser_radius * 2.0)
+                hit_area.setCapStyle(Qt.PenCapStyle.RoundCap)
+                hit_area.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                hit = hit_area.createStroke(stroke.path).contains(position)
+            if hit:
                 del self._strokes[index]
                 self._eraser_changed = True
+                self._invalidate_stroke_cache()
                 return
 
     def _finish_erase(self, position: QPointF) -> None:
@@ -646,17 +975,22 @@ class InkCanvas(QWidget):
             if math.hypot(position.x() - last.x(), position.y() - last.y()) >= 0.8:
                 self._eraser_points.append(QPointF(position))
                 self._apply_eraser_shape(self._eraser_shape([last, QPointF(position)]))
+            self._erase_masks.append((self._stroke_serial, self._eraser_shape(self._eraser_points)))
         else:
             self._erase_whole_stroke_at(self._eraser_start)
 
         self._erasing = False
         self._eraser_cursor = None
         if self._eraser_changed:
-            after = clone_strokes(self._strokes)
-            self._actions.append(("erase", (self._eraser_before, after)))
+            after_strokes = clone_strokes(self._strokes)
+            after_masks = clone_erase_masks(self._erase_masks)
+            self._actions.append(
+                ("erase", (self._eraser_before, self._eraser_masks_before, after_strokes, after_masks))
+            )
             self._redo_stack.clear()
             self._emit_history()
         self._eraser_before = []
+        self._eraser_masks_before = []
         self._eraser_points = []
         self.update()
 
@@ -685,10 +1019,14 @@ class InkCanvas(QWidget):
             if self._strokes:
                 self._strokes.pop()
         elif kind == "clear":
-            self._strokes = clone_strokes(payload)
+            strokes, masks = payload
+            self._strokes = clone_strokes(strokes)
+            self._erase_masks = clone_erase_masks(masks)
         elif kind == "erase":
-            before, _after = payload
-            self._strokes = clone_strokes(before)
+            before_strokes, before_masks, _after_strokes, _after_masks = payload
+            self._strokes = clone_strokes(before_strokes)
+            self._erase_masks = clone_erase_masks(before_masks)
+        self._invalidate_stroke_cache()
         self._redo_stack.append(action)
         self._emit_history()
         self.update()
@@ -702,9 +1040,12 @@ class InkCanvas(QWidget):
             self._strokes.append(payload)
         elif kind == "clear":
             self._strokes.clear()
+            self._erase_masks.clear()
         elif kind == "erase":
-            _before, after = payload
-            self._strokes = clone_strokes(after)
+            _before_strokes, _before_masks, after_strokes, after_masks = payload
+            self._strokes = clone_strokes(after_strokes)
+            self._erase_masks = clone_erase_masks(after_masks)
+        self._invalidate_stroke_cache()
         self._actions.append(action)
         self._emit_history()
         self.update()
@@ -713,9 +1054,11 @@ class InkCanvas(QWidget):
         if not self._strokes:
             return
         self._current = None
-        self._actions.append(("clear", clone_strokes(self._strokes)))
+        self._actions.append(("clear", (clone_strokes(self._strokes), clone_erase_masks(self._erase_masks))))
         self._redo_stack.clear()
         self._strokes.clear()
+        self._erase_masks.clear()
+        self._invalidate_stroke_cache()
         self._emit_history()
         self.update()
 

@@ -48,6 +48,7 @@ class AppController(QObject):
 
         self.canvas = InkCanvas()
         self.canvas.set_pen_style(self.settings.pen_color, self.settings.pen_width)
+        self.canvas.set_follow_wheel_scroll(self.settings.follow_wheel_scroll)
         self.toolbar = ToolbarWindow(self.settings.pen_color, self.settings.pen_width)
         self.toolbar.set_mode_hotkey(self.settings.mode_hotkey)
         self.toolbar.restore_or_place(self.settings.toolbar_position)
@@ -58,6 +59,7 @@ class AppController(QObject):
         self.toolbar.undoRequested.connect(self.canvas.undo)
         self.toolbar.redoRequested.connect(self.canvas.redo)
         self.toolbar.clearRequested.connect(self.canvas.clear)
+        self.toolbar.rectEraseToggled.connect(self.canvas.set_rectangle_erase_mode)
         self.toolbar.colorChanged.connect(self._color_changed)
         self.toolbar.widthChanged.connect(self._width_changed)
         self.toolbar.settingsRequested.connect(self._queue_settings)
@@ -263,6 +265,7 @@ class AppController(QObject):
             self.settings.mode_hotkey,
             is_auto_start_enabled(),
             self.settings.language,
+            self.settings.follow_wheel_scroll,
             self._apply_hotkeys,
             self.toolbar,
         )
@@ -279,10 +282,12 @@ class AppController(QObject):
         self._settings_dialog = None
         dialog.deleteLater()
         if values is not None:
-            _canvas, _mode, auto_start, language = values
+            _canvas, _mode, auto_start, language, follow_wheel_scroll = values
             old_language = self.settings.language
             self.settings.language = language
+            self.settings.follow_wheel_scroll = follow_wheel_scroll
             self.settings.sync()
+            self.canvas.set_follow_wheel_scroll(follow_wheel_scroll)
             ok, message = set_auto_start(auto_start)
             if not ok:
                 QTimer.singleShot(

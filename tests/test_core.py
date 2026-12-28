@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 
 import pytest
@@ -24,6 +25,7 @@ from desktop_canvas.ink_canvas import (
     build_ribbon_path,
     centered_smooth_stroke,
     sample_smooth_stroke,
+    trim_tail_hooks,
 )
 from desktop_canvas.i18n import get_language, set_language, tr
 from desktop_canvas.settings_dialog import SettingsDialog, ShortcutCaptureButton
@@ -69,6 +71,12 @@ def _path_reaches(path: QPainterPath, point: QPointF, radius: float = 1.5) -> bo
     probe = QPainterPath()
     probe.addEllipse(point, radius, radius)
     return path.intersects(probe)
+
+
+def _canvas_alpha_at(canvas, point: QPointF) -> int:
+    image = canvas.grab().toImage()
+    ratio = image.devicePixelRatio()
+    return image.pixelColor(round(point.x() * ratio), round(point.y() * ratio)).alpha()
 
 
 def test_hotkey_parse_and_qt_conversion():
@@ -120,11 +128,31 @@ def test_centered_smoothing_rejects_jitter_without_tip_lag():
 
 def test_ribbon_path_has_no_overlap_holes(app):
     points = [QPointF(10 + index * 12, 30 + index * 2) for index in range(8)]
-    stroke = Stroke(QColor("#1677FF"), 3.0, points, [1.8, 3.0, 3.2, 3.0, 2.7, 2.4, 2.1, 1.6])
-    stroke.rebuild_path()
-    assert stroke.path.contains(points[4])
-    assert _path_reaches(stroke.path, points[0])
-    assert _path_reaches(stroke.path, points[-1])
+    ribbon = build_ribbon_path(points, [1.8, 3.0, 3.2, 3.0, 2.7, 2.4, 2.1, 1.6])
+    assert ribbon.contains(points[4])
+    assert _path_reaches(ribbon, points[0])
+    assert _path_reaches(ribbon, points[-1])
+
+
+def test_curved_ribbon_uses_one_smooth_boundary_without_joint_blobs(app):
+    points = [QPointF(20 + index * 12, 100 + 45 * math.sin(index / 4.0)) for index in range(16)]
+    widths = [2.8] * len(points)
+    sampled_points, _sampled_widths = sample_smooth_stroke(points, widths)
+    ribbon = build_ribbon_path(points, widths)
+    assert ribbon.contains(sampled_points[len(sampled_points) // 2])
+    assert ribbon.elementCount() < len(sampled_points) * 2.5 + 16
+
+
+def test_calligraphy_width_is_heavier_on_downstrokes_than_upstrokes(app):
+    canvas = InkCanvas()
+    canvas.set_pen_style(QColor("#1D2939"), 3.0)
+    start = QPointF(100, 100)
+    downward = canvas._dynamic_width(start, QPointF(100, 105))
+    horizontal = canvas._dynamic_width(start, QPointF(105, 100))
+    upward = canvas._dynamic_width(start, QPointF(100, 95))
+    assert downward > horizontal > upward
+    assert downward / upward < 2.0
+    canvas.close()
 
 
 def test_quadratic_sampling_rounds_letter_corners_and_cursor_is_small(app):
@@ -136,6 +164,17 @@ def test_quadratic_sampling_rounds_letter_corners_and_cursor_is_small(app):
     assert len(sampled_widths) == len(sampled_points)
     assert not any(point.x() == 0 and point.y() == 30 for point in sampled_points[1:-1])
     assert _make_brush_cursor().pixmap().width() == 22
+
+
+def test_tiny_release_hook_is_trimmed_but_straight_continuation_is_kept():
+    hooked = [QPointF(0, 0), QPointF(20, 0), QPointF(40, 0), QPointF(41.5, 4.2)]
+    points, widths = trim_tail_hooks(hooked, [2.0] * len(hooked))
+    assert points[-1] == QPointF(40, 0)
+    assert len(widths) == len(points)
+
+    straight = [QPointF(0, 0), QPointF(20, 0), QPointF(40, 0), QPointF(45, 0)]
+    kept, _widths = trim_tail_hooks(straight, [2.0] * len(straight))
+    assert kept[-1] == QPointF(45, 0)
 
 
 def test_wheel_router_injects_vertical_and_horizontal_deltas():
@@ -195,6 +234,48 @@ def test_canvas_wheel_event_is_forwarded_while_drawing(app):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
+def test_canvas_ink_can_follow_wheel_scroll_without_cache_rebuild(app):
+    class FakeRouter:
+        def forward(self, vertical_delta, horizontal_delta=0):
+            return True
+
+    canvas = InkCanvas()
+    canvas.setGeometry(80, 80, 900, 650)
+    canvas.set_pen_style(QColor("#1677FF"), 3.0)
+    canvas.show_in_mode(True)
+    app.processEvents()
+    canvas.grab()
+    baseline = canvas._cache_rebuild_count
+    _draw_stroke(canvas, [QPointF(150 + index * 5, 200) for index in range(20)])
+    assert _canvas_alpha_at(canvas, QPointF(190, 200)) > 50
+    assert canvas._cache_rebuild_count == baseline
+
+    canvas._wheel_router = FakeRouter()
+    canvas.set_follow_wheel_scroll(True)
+    event = QWheelEvent(
+        QPointF(190, 200),
+        QPointF(190, 200),
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.ScrollUpdate,
+        False,
+    )
+    QApplication.sendEvent(canvas, event)
+    QTest.qWait(130)
+    assert canvas._ink_offset_y > 0
+    assert canvas._cache_rebuild_count == baseline
+    assert _canvas_alpha_at(canvas, QPointF(190, 200)) <= 5
+    assert _canvas_alpha_at(canvas, QPointF(190, 200 + canvas._ink_offset_y)) > 50
+
+    _draw_stroke(canvas, [QPointF(150, 350), QPointF(190, 350), QPointF(230, 350)])
+    assert canvas.stroke_count == 2
+    assert _canvas_alpha_at(canvas, QPointF(190, 350)) > 50
+    canvas.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
 def test_canvas_drawing_history_and_click_through(app):
     canvas = InkCanvas()
     canvas.setGeometry(80, 80, 900, 650)
@@ -212,15 +293,20 @@ def test_canvas_drawing_history_and_click_through(app):
     assert not normal_style & WS_EX_TRANSPARENT
     blank_pixel = canvas.grab().toImage().pixelColor(10, 10)
     assert blank_pixel.alpha() == 1
+    baseline_rebuilds = canvas._cache_rebuild_count
+    cached_layer = canvas._stroke_cache
+    assert cached_layer is not None
 
     _draw_stroke(canvas, [QPointF(100 + index * 9, 180 + (index % 6) * 8) for index in range(32)])
     assert canvas.stroke_count == 1
     assert canvas.has_ink
     stroke = canvas._strokes[0]
-    middle = stroke.points[len(stroke.points) // 2]
-    assert stroke.path.contains(middle)
+    assert not stroke.path.isEmpty()
+    assert stroke.path.currentPosition() == stroke.points[-1]
     assert len(stroke.widths) == len(stroke.points)
     assert stroke.widths[-1] < max(stroke.widths)
+    assert canvas._stroke_cache is cached_layer
+    assert canvas._cache_rebuild_count == baseline_rebuilds
 
     canvas.set_interactive(False)
     app.processEvents()
@@ -238,6 +324,61 @@ def test_canvas_drawing_history_and_click_through(app):
     canvas.undo()
     assert canvas.stroke_count == 1
 
+    canvas.close()
+    app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
+def test_completed_strokes_use_incremental_cache_without_full_rebuilds(app):
+    canvas = InkCanvas()
+    canvas.setGeometry(80, 80, 900, 650)
+    canvas.set_pen_style(QColor("#1677FF"), 3.0)
+    canvas.show_in_mode(True)
+    app.processEvents()
+    canvas.grab()
+    baseline = canvas._cache_rebuild_count
+    cached_layer = canvas._stroke_cache
+    assert cached_layer is not None
+
+    for row in range(12):
+        points = [QPointF(90 + index * 5, 100 + row * 38 + (index % 3)) for index in range(24)]
+        _draw_stroke(canvas, points)
+    app.processEvents()
+
+    assert canvas.stroke_count == 12
+    assert canvas._stroke_cache is cached_layer
+    assert canvas._cache_rebuild_count == baseline
+    canvas.grab()
+    assert canvas._cache_rebuild_count == baseline
+
+    canvas.undo()
+    canvas.grab()
+    assert canvas._cache_rebuild_count == baseline + 1
+    canvas.close()
+    app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
+def test_live_ink_is_visible_before_mouse_release(app):
+    canvas = InkCanvas()
+    canvas.setGeometry(80, 80, 900, 650)
+    canvas.set_pen_style(QColor("#1677FF"), 3.0)
+    canvas.show_in_mode(True)
+    app.processEvents()
+    canvas.grab()
+
+    points = [QPointF(100 + index * 8, 240 + (index % 3)) for index in range(12)]
+    _send_mouse(canvas, QEvent.Type.MouseButtonPress, points[0], Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    for point in points[1:]:
+        _send_mouse(canvas, QEvent.Type.MouseMove, point, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton)
+
+    assert canvas._current is not None
+    assert canvas._current.live_path.currentPosition() == canvas._current.points[-1]
+    assert _canvas_alpha_at(canvas, canvas._current.points[-1]) > 50
+    assert canvas.stroke_count == 0
+
+    _send_mouse(canvas, QEvent.Type.MouseButtonRelease, points[-1], Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton)
+    assert canvas.stroke_count == 1
     canvas.close()
     app.processEvents()
 
@@ -278,16 +419,65 @@ def test_right_drag_erases_a_local_gap_and_preserves_both_sides(app):
     center_x = (left_probe.x() + right_probe.x()) / 2.0
     _right_drag(canvas, [QPointF(center_x, 280), QPointF(center_x, 300), QPointF(center_x, 320), QPointF(center_x, 350)])
     assert canvas.stroke_count == 1
-    erased = canvas._strokes[0]
-    assert erased.erased
-    assert _path_reaches(erased.path, left_probe)
-    assert _path_reaches(erased.path, right_probe)
-    assert not _path_reaches(erased.path, QPointF(center_x, 320), radius=4.0)
-    canvas.undo()
+    assert len(canvas._erase_masks) == 1
     assert not canvas._strokes[0].erased
-    assert _path_reaches(canvas._strokes[0].path, QPointF(center_x, 320), radius=4.0)
+    assert _canvas_alpha_at(canvas, left_probe) > 50
+    assert _canvas_alpha_at(canvas, right_probe) > 50
+    assert _canvas_alpha_at(canvas, QPointF(center_x, 320)) <= 5
+    canvas.undo()
+    assert not canvas._erase_masks
+    assert _canvas_alpha_at(canvas, QPointF(center_x, 320)) > 50
     canvas.redo()
-    assert canvas._strokes[0].erased
+    assert len(canvas._erase_masks) == 1
+    assert _canvas_alpha_at(canvas, QPointF(center_x, 320)) <= 5
+    _draw_stroke(canvas, [QPointF(center_x, 295), QPointF(center_x, 320), QPointF(center_x, 345)])
+    assert canvas.stroke_count == 2
+    assert _canvas_alpha_at(canvas, QPointF(center_x, 320)) > 50
+    canvas.close()
+    app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
+def test_rectangle_selection_erases_only_the_selected_area(app):
+    canvas = InkCanvas()
+    canvas.setGeometry(80, 80, 900, 650)
+    canvas.set_pen_style(QColor("#1677FF"), 3.0)
+    canvas.show_in_mode(True)
+    app.processEvents()
+    canvas.grab()
+    baseline = canvas._cache_rebuild_count
+    raw = [QPointF(100 + index * 3, 320) for index in range(100)]
+    _draw_stroke(canvas, raw)
+    assert canvas._cache_rebuild_count == baseline
+    stroke = canvas._strokes[0]
+    left_probe = next(point for point in stroke.points if point.x() < 195)
+    right_probe = next(point for point in reversed(stroke.points) if point.x() > 265)
+
+    canvas.set_rectangle_erase_mode(True)
+    assert canvas.rectangle_erase_mode
+    _draw_stroke(canvas, [QPointF(200, 285), QPointF(230, 320), QPointF(260, 355)])
+
+    assert canvas.stroke_count == 1
+    assert len(canvas._erase_masks) == 1
+    assert not canvas._strokes[0].erased
+    assert _canvas_alpha_at(canvas, left_probe) > 50
+    assert _canvas_alpha_at(canvas, right_probe) > 50
+    assert _canvas_alpha_at(canvas, QPointF(230, 320)) <= 5
+    canvas.grab()
+    assert canvas._cache_rebuild_count == baseline
+
+    canvas.undo()
+    assert canvas.stroke_count == 1
+    assert not canvas._erase_masks
+    assert _canvas_alpha_at(canvas, QPointF(230, 320)) > 50
+    canvas.redo()
+    assert len(canvas._erase_masks) == 1
+    assert _canvas_alpha_at(canvas, QPointF(230, 320)) <= 5
+    canvas.set_rectangle_erase_mode(False)
+    assert not canvas.rectangle_erase_mode
+    _draw_stroke(canvas, [QPointF(205, 320), QPointF(230, 320), QPointF(255, 320)])
+    assert canvas.stroke_count == 2
+    assert _canvas_alpha_at(canvas, QPointF(230, 320)) > 50
     canvas.close()
     app.processEvents()
 
@@ -295,7 +485,9 @@ def test_right_drag_erases_a_local_gap_and_preserves_both_sides(app):
 def test_toolbar_mode_and_history_state(app):
     toolbar = ToolbarWindow(QColor("#1677FF"), 5.0)
     settings_requests = []
+    rectangle_requests = []
     toolbar.settingsRequested.connect(lambda: settings_requests.append(True))
+    toolbar.rectEraseToggled.connect(rectangle_requests.append)
     toolbar.set_mode(False)
     toolbar.set_mode(True)
     toolbar.update_history(True, False, True)
@@ -305,6 +497,9 @@ def test_toolbar_mode_and_history_state(app):
     assert toolbar.size().width() >= 760
     toolbar.settings_button.click()
     assert settings_requests == [True]
+    toolbar.rect_erase_button.click()
+    toolbar.rect_erase_button.click()
+    assert rectangle_requests == [True, False]
     toolbar.close()
 
 
@@ -330,11 +525,13 @@ def test_settings_store_round_trip(tmp_path):
     store.pen_color = QColor("#12B76A")
     store.pen_width = 9
     store.language = "en_US"
+    store.follow_wheel_scroll = True
     assert store.canvas_hotkey == "Ctrl+Shift+J"
     assert store.mode_hotkey == "F10"
     assert store.pen_color.name().lower() == "#12b76a"
     assert store.pen_width == 9
     assert store.language == "en_US"
+    assert store.follow_wheel_scroll is True
 
 
 def test_english_interface_and_language_selector(app):
@@ -352,6 +549,7 @@ def test_english_interface_and_language_selector(app):
             "Ctrl+Alt+B",
             False,
             "zh_CN",
+            False,
             lambda _bindings: (True, ""),
         )
         assert dialog.windowTitle() == "QingMo Desktop Canvas Settings"
@@ -359,7 +557,10 @@ def test_english_interface_and_language_selector(app):
         english_index = dialog.language_combo.findData("en_US")
         assert english_index >= 0
         dialog.language_combo.setCurrentIndex(english_index)
-        assert dialog.values()[-1] == "en_US"
+        dialog.follow_wheel_checkbox.setChecked(True)
+        values = dialog.values()
+        assert values[3] == "en_US"
+        assert values[4] is True
         dialog.close()
         toolbar.close()
     finally:

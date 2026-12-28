@@ -8,9 +8,11 @@ A transparent, always-on-top drawing layer for Windows. Draw over a browser, PDF
 
 - Transparent, click-through overlay with a separate movable toolbar.
 - Low-latency ink designed for Chinese characters, digits, and Latin letters.
-- Centered curve smoothing, quadratic corner sampling, variable stroke width, and tapered start/end strokes.
+- Immediate round-cap quadratic live ink; completed strokes use two centered smoothing passes and directional pen pressure—heavier downstrokes, lighter upstrokes, medium horizontal strokes—plus tiny release-hook cleanup.
 - Scroll the underlying page with the wheel while remaining in drawing mode.
-- Right-click a stroke to delete the whole stroke; hold the right button and drag to erase part of it.
+- Enable **Move canvas ink with mouse-wheel scrolling** in Settings to translate existing marks with the scrolled page so annotations follow the content; disable it to keep ink fixed on screen.
+- Right-click a stroke to delete the whole stroke; hold the right button and drag to erase part of it. Ink can immediately be written back over an erased area.
+- Use the toolbar's **Erase selection** tool and drag a rectangle to remove every ink pixel inside the selected area; the operation is undoable and redoable.
 - Undo and redo for drawing, clearing, and partial erasing.
 - Five presets, custom color, four pen widths, and a compact cursor ring.
 - Configurable global shortcuts for showing the canvas and switching between drawing and browse-through modes.
@@ -41,6 +43,7 @@ python main.py
 - In drawing mode, the left mouse button writes, the wheel scrolls the content below, a right click deletes one stroke, and a right-button drag erases locally.
 - In browse-through mode, clicks and scrolling go to the content below while the ink stays on screen.
 - Open the toolbar gear to record new shortcuts, choose the display language, or enable background startup.
+- Wheel-follow mode uses the Windows wheel-line setting to estimate the scroll distance. Exact pixel steps can differ slightly between browsers and PDF readers.
 - Quit the application from the system tray menu.
 
 The canvas is a screen annotation layer. Ink is not attached to scrolled content and is not saved as an image. Exclusive fullscreen games, the Windows lock screen, and UAC secure desktop do not show ordinary desktop overlays.

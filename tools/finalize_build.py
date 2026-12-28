@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import hashlib
 from pathlib import Path
 
 
@@ -25,6 +26,20 @@ def main() -> None:
         target.unlink()
     SOURCE.replace(target)
     print(f"Executable ready: {target.name.encode('unicode_escape').decode()} ({target.stat().st_size} bytes)")
+    locked: list[Path] = []
+    for old_executable in DIST.glob("*.exe"):
+        if old_executable == target:
+            continue
+        try:
+            old_executable.unlink()
+            print(f"Removed old executable: {old_executable.name.encode('unicode_escape').decode()}")
+        except PermissionError:
+            locked.append(old_executable)
+    if locked:
+        names = ", ".join(item.name.encode("unicode_escape").decode() for item in locked)
+        print(f"Skipped running executables: {names}")
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    (DIST / "SHA256SUMS.txt").write_text(f"{digest}  {target.name}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

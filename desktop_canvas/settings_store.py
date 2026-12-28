@@ -82,6 +82,17 @@ class SettingsStore:
     def language(self, value: str) -> None:
         self._settings.setValue("ui/language", normalize_language(value))
 
+    @property
+    def follow_wheel_scroll(self) -> bool:
+        value = self._settings.value("canvas/follow_wheel_scroll", False)
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+    @follow_wheel_scroll.setter
+    def follow_wheel_scroll(self, value: bool) -> None:
+        self._settings.setValue("canvas/follow_wheel_scroll", bool(value))
+
     def sync(self) -> None:
         self._settings.sync()
 

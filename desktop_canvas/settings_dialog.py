@@ -99,6 +99,7 @@ class SettingsDialog(QDialog):
         mode_hotkey: str,
         auto_start: bool,
         language: str,
+        follow_wheel_scroll: bool,
         apply_hotkeys: Callable[[dict[str, HotkeySpec]], tuple[bool, str]],
         parent: QWidget | None = None,
     ) -> None:
@@ -109,9 +110,16 @@ class SettingsDialog(QDialog):
         self.setModal(True)
         self.setFixedWidth(548)
         self.setObjectName("settingsDialog")
-        self._build_ui(canvas_hotkey, mode_hotkey, auto_start, language)
+        self._build_ui(canvas_hotkey, mode_hotkey, auto_start, language, follow_wheel_scroll)
 
-    def _build_ui(self, canvas_hotkey: str, mode_hotkey: str, auto_start: bool, language: str) -> None:
+    def _build_ui(
+        self,
+        canvas_hotkey: str,
+        mode_hotkey: str,
+        auto_start: bool,
+        language: str,
+        follow_wheel_scroll: bool,
+    ) -> None:
         self.setStyleSheet(
             "QDialog#settingsDialog { background: #F5F7FB; }"
             "QLabel#eyebrow { color: #1677FF; font-size: 12px; font-weight: 700; }"
@@ -202,6 +210,11 @@ class SettingsDialog(QDialog):
         language_row.addWidget(self.language_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         option_layout.addLayout(language_row)
 
+        self.follow_wheel_checkbox = QCheckBox(tr("settings.follow_wheel"), option_card)
+        self.follow_wheel_checkbox.setChecked(follow_wheel_scroll)
+        self.follow_wheel_checkbox.setToolTip(tr("settings.follow_wheel_help"))
+        option_layout.addWidget(self.follow_wheel_checkbox)
+
         self.auto_start_checkbox = QCheckBox(tr("settings.auto_start"), option_card)
         self.auto_start_checkbox.setChecked(auto_start)
         self.auto_start_checkbox.setToolTip(tr("settings.auto_start_tip"))
@@ -272,11 +285,12 @@ class SettingsDialog(QDialog):
         self.error_label.clear()
         self.accept()
 
-    def values(self) -> tuple[str, str, bool, str]:
+    def values(self) -> tuple[str, str, bool, str, bool]:
         return (
             self.canvas_capture.spec.text(),
             self.mode_capture.spec.text(),
             self.auto_start_checkbox.isChecked(),
             str(self.language_combo.currentData()),
+            self.follow_wheel_checkbox.isChecked(),
         )
 

@@ -27,6 +27,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "toolbar.undo": {"zh_CN": "撤销上一笔", "en_US": "Undo last stroke"},
     "toolbar.redo": {"zh_CN": "重做上一笔", "en_US": "Redo last stroke"},
     "toolbar.clear": {"zh_CN": "清空画布（可撤销）", "en_US": "Clear canvas (undoable)"},
+    "toolbar.rect_erase": {"zh_CN": "框选擦除：拖动选择要清除的区域", "en_US": "Erase selection: drag a rectangle"},
     "toolbar.settings": {"zh_CN": "设置快捷键与启动选项", "en_US": "Shortcuts and startup settings"},
     "toolbar.hide": {"zh_CN": "隐藏画布并保留墨迹", "en_US": "Hide canvas and keep ink"},
     "toolbar.color_dialog": {"zh_CN": "选择画笔颜色", "en_US": "Choose pen color"},
@@ -60,6 +61,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "settings.language_help": {
         "zh_CN": "更改后请退出并重新打开程序。",
         "en_US": "Quit and reopen the app after changing this option.",
+    },
+    "settings.follow_wheel": {
+        "zh_CN": "画布墨迹随鼠标滚轮移动",
+        "en_US": "Move canvas ink with mouse-wheel scrolling",
+    },
+    "settings.follow_wheel_help": {
+        "zh_CN": "开启后，滚动下方网页或文档时，已有标记会一起移动；可在使用中随时切换。",
+        "en_US": "When enabled, existing marks move with the webpage or document as you scroll. This can be toggled at any time.",
     },
     "settings.auto_start": {"zh_CN": "打开 Windows 后自动在后台运行", "en_US": "Start in the background after signing in to Windows"},
     "settings.auto_start_tip": {

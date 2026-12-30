@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+- Changed the bitmap cache to canvas/world coordinates, so ink scrolled beyond the screen is never cropped and returns intact when scrolling back.
+- Expanded the cache non-destructively when new writing occurs outside the current cached region.
+- Kept rectangle erase masks in the same world coordinate system and verified selection erase after wheel translation.
+- Added regression coverage for scrolling more than one screen away and back without losing original ink.
+
 ## 1.3.0
 
 - Added an optional **Move canvas ink with mouse-wheel scrolling** setting so existing annotations follow scrolled browser, document, and PDF content.

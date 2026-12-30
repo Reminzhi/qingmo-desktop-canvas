@@ -272,6 +272,35 @@ def test_canvas_ink_can_follow_wheel_scroll_without_cache_rebuild(app):
     _draw_stroke(canvas, [QPointF(150, 350), QPointF(190, 350), QPointF(230, 350)])
     assert canvas.stroke_count == 2
     assert _canvas_alpha_at(canvas, QPointF(190, 350)) > 50
+    canvas.set_rectangle_erase_mode(True)
+    _draw_stroke(canvas, [QPointF(165, 330), QPointF(190, 350), QPointF(215, 370)])
+    assert _canvas_alpha_at(canvas, QPointF(190, 350)) <= 5
+    assert len(canvas._erase_masks) == 1
+    canvas.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlay behavior")
+def test_ink_survives_scrolling_beyond_screen_and_back(app):
+    canvas = InkCanvas()
+    canvas.setGeometry(80, 80, 900, 650)
+    canvas.set_pen_style(QColor("#1677FF"), 3.0)
+    canvas.show_in_mode(True)
+    app.processEvents()
+    canvas.grab()
+    _draw_stroke(canvas, [QPointF(180, 220), QPointF(220, 220), QPointF(260, 220)])
+    baseline = canvas._cache_rebuild_count
+    cached_layer = canvas._stroke_cache
+    assert _canvas_alpha_at(canvas, QPointF(220, 220)) > 50
+
+    canvas._shift_ink_with_wheel(2400, 0, 0, 0)
+    assert canvas._ink_offset_y > canvas.height()
+    assert _canvas_alpha_at(canvas, QPointF(220, 220)) <= 5
+    canvas._shift_ink_with_wheel(-2400, 0, 0, 0)
+
+    assert canvas._ink_offset_y == 0
+    assert canvas._stroke_cache is cached_layer
+    assert canvas._cache_rebuild_count == baseline
+    assert _canvas_alpha_at(canvas, QPointF(220, 220)) > 50
     canvas.close()
 
 

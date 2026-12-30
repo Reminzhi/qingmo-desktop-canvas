@@ -379,6 +379,8 @@ class InkCanvas(QWidget):
         self._stroke_cache: QImage | None = None
         self._stroke_cache_dirty = True
         self._cache_rebuild_count = 0
+        self._cache_origin_x = 0.0
+        self._cache_origin_y = 0.0
 
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -558,28 +560,49 @@ class InkCanvas(QWidget):
         if self._stroke_cache is None:
             return False
         ratio = max(1.0, float(self.devicePixelRatioF()))
-        width = max(1, round(self.width() * ratio))
-        height = max(1, round(self.height() * ratio))
-        return self._stroke_cache.width() == width and self._stroke_cache.height() == height
+        return abs(self._stroke_cache.devicePixelRatio() - ratio) < 0.01
 
     def _invalidate_stroke_cache(self) -> None:
         self._stroke_cache_dirty = True
         self._stroke_cache = None
+        self._cache_origin_x = 0.0
+        self._cache_origin_y = 0.0
+
+    def _stroke_cache_bounds(self) -> QRectF:
+        bounds = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        for stroke in self._strokes:
+            stroke_bounds = stroke.ribbon_path.boundingRect()
+            if stroke_bounds.isEmpty():
+                stroke_bounds = stroke.path.boundingRect()
+            if not stroke_bounds.isEmpty():
+                bounds = bounds.united(stroke_bounds.adjusted(-12.0, -12.0, 12.0, 12.0))
+        for _serial, mask in self._erase_masks:
+            mask_bounds = mask.boundingRect()
+            if not mask_bounds.isEmpty():
+                bounds = bounds.united(mask_bounds.adjusted(-8.0, -8.0, 8.0, 8.0))
+        left = math.floor((bounds.left() - 32.0) / 32.0) * 32.0
+        top = math.floor((bounds.top() - 32.0) / 32.0) * 32.0
+        right = math.ceil((bounds.right() + 32.0) / 32.0) * 32.0
+        bottom = math.ceil((bounds.bottom() + 32.0) / 32.0) * 32.0
+        return QRectF(left, top, max(32.0, right - left), max(32.0, bottom - top))
 
     def _ensure_stroke_cache(self) -> QImage:
         if not self._stroke_cache_dirty and self._cache_dimensions_match():
             return self._stroke_cache
+        bounds = self._stroke_cache_bounds()
+        self._cache_origin_x = bounds.left()
+        self._cache_origin_y = bounds.top()
         ratio = max(1.0, float(self.devicePixelRatioF()))
         cache = QImage(
-            max(1, round(self.width() * ratio)),
-            max(1, round(self.height() * ratio)),
+            max(1, round(bounds.width() * ratio)),
+            max(1, round(bounds.height() * ratio)),
             QImage.Format.Format_ARGB32_Premultiplied,
         )
         cache.setDevicePixelRatio(ratio)
         cache.fill(Qt.GlobalColor.transparent)
         cache_painter = QPainter(cache)
         cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        cache_painter.translate(-bounds.left(), -bounds.top())
         self._paint_strokes_with_masks(cache_painter)
         cache_painter.end()
         self._stroke_cache = cache
@@ -587,12 +610,52 @@ class InkCanvas(QWidget):
         self._cache_rebuild_count += 1
         return cache
 
+    def _ensure_cache_covers(self, required: QRectF) -> None:
+        if self._stroke_cache is None or self._stroke_cache_dirty:
+            return
+        ratio = max(1.0, float(self.devicePixelRatioF()))
+        current = QRectF(
+            self._cache_origin_x,
+            self._cache_origin_y,
+            self._stroke_cache.width() / ratio,
+            self._stroke_cache.height() / ratio,
+        )
+        if current.contains(required):
+            return
+        expanded = current.united(required.adjusted(-48.0, -48.0, 48.0, 48.0))
+        left = math.floor((expanded.left() - 32.0) / 32.0) * 32.0
+        top = math.floor((expanded.top() - 32.0) / 32.0) * 32.0
+        right = math.ceil((expanded.right() + 32.0) / 32.0) * 32.0
+        bottom = math.ceil((expanded.bottom() + 32.0) / 32.0) * 32.0
+        new_bounds = QRectF(left, top, max(32.0, right - left), max(32.0, bottom - top))
+        expanded_cache = QImage(
+            max(1, round(new_bounds.width() * ratio)),
+            max(1, round(new_bounds.height() * ratio)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        expanded_cache.setDevicePixelRatio(ratio)
+        expanded_cache.fill(Qt.GlobalColor.transparent)
+        cache_painter = QPainter(expanded_cache)
+        cache_painter.drawImage(
+            QPointF(self._cache_origin_x - new_bounds.left(), self._cache_origin_y - new_bounds.top()),
+            self._stroke_cache,
+        )
+        cache_painter.end()
+        self._stroke_cache = expanded_cache
+        self._cache_origin_x = new_bounds.left()
+        self._cache_origin_y = new_bounds.top()
+
     def _append_stroke_to_cache(self, stroke: Stroke) -> bool:
         if self._stroke_cache_dirty or not self._cache_dimensions_match():
             return False
+        stroke_bounds = stroke.ribbon_path.boundingRect()
+        if stroke_bounds.isEmpty():
+            stroke_bounds = stroke.path.boundingRect()
+        if not stroke_bounds.isEmpty():
+            self._ensure_cache_covers(stroke_bounds.adjusted(-8.0, -8.0, 8.0, 8.0))
         cache_painter = QPainter(self._stroke_cache)
         cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        cache_painter.translate(-self._cache_origin_x, -self._cache_origin_y)
         self._draw_stroke(cache_painter, stroke)
         cache_painter.end()
         return True
@@ -626,7 +689,7 @@ class InkCanvas(QWidget):
         cache_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
         cache_painter.setPen(Qt.PenStyle.NoPen)
         cache_painter.setBrush(QColor(0, 0, 0, 255))
-        cache_painter.translate(self._ink_offset_x, self._ink_offset_y)
+        cache_painter.translate(-self._cache_origin_x, -self._cache_origin_y)
         cache_painter.drawPath(shape)
         cache_painter.end()
 
@@ -655,15 +718,6 @@ class InkCanvas(QWidget):
             shift_x = -round((horizontal_delta / 120.0) * char_count * 8.0)
         if not shift_x and not shift_y:
             return
-        if not self._stroke_cache_dirty and self._cache_dimensions_match() and self._stroke_cache is not None:
-            old_cache = self._stroke_cache
-            shifted = QImage(old_cache.size(), QImage.Format.Format_ARGB32_Premultiplied)
-            shifted.setDevicePixelRatio(old_cache.devicePixelRatio())
-            shifted.fill(Qt.GlobalColor.transparent)
-            cache_painter = QPainter(shifted)
-            cache_painter.drawImage(QPointF(shift_x, shift_y), old_cache)
-            cache_painter.end()
-            self._stroke_cache = shifted
         self._ink_offset_x += shift_x
         self._ink_offset_y += shift_y
         self.update()
@@ -691,7 +745,11 @@ class InkCanvas(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        painter.drawImage(0, 0, self._ensure_stroke_cache())
+        cache = self._ensure_stroke_cache()
+        painter.drawImage(
+            QPointF(self._cache_origin_x + self._ink_offset_x, self._cache_origin_y + self._ink_offset_y),
+            cache,
+        )
         painter.save()
         painter.translate(self._ink_offset_x, self._ink_offset_y)
         if self._current is not None:

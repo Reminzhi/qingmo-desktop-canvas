@@ -11,6 +11,7 @@ A transparent, always-on-top drawing layer for Windows. Draw over a browser, PDF
 - Immediate round-cap quadratic live ink; completed strokes use two centered smoothing passes and directional pen pressure—heavier downstrokes, lighter upstrokes, medium horizontal strokes—plus tiny release-hook cleanup.
 - Scroll the underlying page with the wheel while remaining in drawing mode.
 - Enable **Move canvas ink with mouse-wheel scrolling** in Settings to translate existing marks with the scrolled page so annotations follow the content; disable it to keep ink fixed on screen.
+- Ink is cached in canvas coordinates, so marks that scroll beyond the screen are restored intact when scrolling back.
 - Right-click a stroke to delete the whole stroke; hold the right button and drag to erase part of it. Ink can immediately be written back over an erased area.
 - Use the toolbar's **Erase selection** tool and drag a rectangle to remove every ink pixel inside the selected area; the operation is undoable and redoable.
 - Undo and redo for drawing, clearing, and partial erasing.

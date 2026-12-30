@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-for %%F in ("dist\*1.3.0.exe") do (
+for %%F in ("dist\*1.3.1.exe") do (
     start "" "%%~fF"
     exit /b 0
 )

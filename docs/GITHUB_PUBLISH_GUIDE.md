@@ -12,7 +12,7 @@
 | 仓库体积 | 源码、测试和文档很小。当前每个单文件 EXE 约 49 MB，小于 GitHub 单文件 100 MiB 的硬限制；不要把多个历史 EXE 提交进 Git。 |
 | 二进制分发 | `.gitignore` 已忽略 `dist/`。建议把 `轻墨桌面画布-1.2.0.exe` 作为 GitHub Release 附件，不放源码仓库。 |
 | 平台范围 | 仅支持 Windows 10/11 x64，依赖 Win32 透明窗口、全局快捷键和滚轮转发；README 与 CI 已明确 Windows。 |
-| 自动化 | 22 项测试覆盖绘制、框选擦除、滚轮随动、快捷键、设置持久化与英文界面；已提供 Windows CI 和手动构建工作流。 |
+| 自动化 | 23 项测试覆盖绘制、框选擦除、滚轮随动、滚出恢复、快捷键、设置持久化与英文界面；已提供 Windows CI 和手动构建工作流。 |
 | 源码许可 | 已准备 MIT License。请确认版权人名称；当前使用 `QingMo Desktop Canvas contributors`。 |
 | 第三方许可 | PySide6/Qt 提供 LGPLv3、GPLv3 或商业许可；发布预编译 EXE 时需遵守所选许可并随发行包提供声明与许可文本。见 `THIRD_PARTY_NOTICES.md`。 |
 | 隐私 | 应用完全本地运行，无网络请求、无遥测；见 `PRIVACY.md`。 |
